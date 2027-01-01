@@ -6729,75 +6729,8 @@ void UpdateFixedFunctionShaderLight(int d3dLightIndex, Light* pShaderLight, D3DX
 	pShaderLight->SpotIntensityDivisor = cos(d3dLight->Theta / 2) - cos(d3dLight->Phi / 2);
 }
 
-// Fixed-function state is consumed by the HLSL FF vertex shader, but most Xbox
-// titles set deferred/complex render states through specialized, unpatched
-// setters (including D3DDevice_SetRenderState_VertexBlend). Those writes land
-// in D3D_g_RenderState without setting g_FFNonTransformDirty, so the dirty-flag
-// early-out can leave vertex blending disabled and skinned meshes in bind pose.
-static void CxbxRefreshFixedFunctionDirtyFromRenderStates()
-{
-	static const xbox::X_D3DRENDERSTATETYPE kFixedFunctionStates[] = {
-		xbox::X_D3DRS_VERTEXBLEND,
-		xbox::X_D3DRS_LIGHTING,
-		xbox::X_D3DRS_SPECULARENABLE,
-		xbox::X_D3DRS_TWOSIDEDLIGHTING,
-		xbox::X_D3DRS_LOCALVIEWER,
-		xbox::X_D3DRS_COLORVERTEX,
-		xbox::X_D3DRS_AMBIENTMATERIALSOURCE,
-		xbox::X_D3DRS_DIFFUSEMATERIALSOURCE,
-		xbox::X_D3DRS_SPECULARMATERIALSOURCE,
-		xbox::X_D3DRS_EMISSIVEMATERIALSOURCE,
-		xbox::X_D3DRS_BACKAMBIENTMATERIALSOURCE,
-		xbox::X_D3DRS_BACKDIFFUSEMATERIALSOURCE,
-		xbox::X_D3DRS_BACKSPECULARMATERIALSOURCE,
-		xbox::X_D3DRS_BACKEMISSIVEMATERIALSOURCE,
-		xbox::X_D3DRS_AMBIENT,
-		xbox::X_D3DRS_BACKAMBIENT,
-		xbox::X_D3DRS_NORMALIZENORMALS,
-		xbox::X_D3DRS_FOGENABLE,
-		xbox::X_D3DRS_FOGTABLEMODE,
-		xbox::X_D3DRS_FOGDENSITY,
-		xbox::X_D3DRS_FOGSTART,
-		xbox::X_D3DRS_FOGEND,
-		xbox::X_D3DRS_RANGEFOGENABLE,
-		xbox::X_D3DRS_POINTSPRITEENABLE,
-		xbox::X_D3DRS_POINTSCALEENABLE,
-		xbox::X_D3DRS_POINTSIZE,
-		xbox::X_D3DRS_POINTSIZE_MIN,
-		xbox::X_D3DRS_POINTSIZE_MAX,
-		xbox::X_D3DRS_POINTSCALE_A,
-		xbox::X_D3DRS_POINTSCALE_B,
-		xbox::X_D3DRS_POINTSCALE_C,
-	};
-
-	static uint32_t s_cachedValues[sizeof(kFixedFunctionStates) / sizeof(kFixedFunctionStates[0])] = {};
-	static bool s_cacheValid = false;
-
-	bool changed = !s_cacheValid;
-	for (size_t i = 0; i < sizeof(kFixedFunctionStates) / sizeof(kFixedFunctionStates[0]); i++) {
-		const auto state = kFixedFunctionStates[i];
-		if (!XboxRenderStates.XboxRenderStateExists(state)) {
-			continue;
-		}
-
-		const uint32_t value = XboxRenderStates.GetXboxRenderState(state);
-		if (s_cachedValues[i] != value) {
-			s_cachedValues[i] = value;
-			changed = true;
-		}
-	}
-
-	s_cacheValid = true;
-	if (changed) {
-		g_FFNonTransformDirty = true;
-	}
-}
-
 void UpdateFixedFunctionVertexShaderState()
 {
-	// Catch render-state writes that never went through a patched setter.
-	CxbxRefreshFixedFunctionDirtyFromRenderStates();
-
 	// Dirty-flag early exit: skip entirely if no Xbox state has changed and GPU data is current.
 	// This avoids redundant computation+upload for multi-pass draws on the same object.
 	// With ~1100 draw calls/frame in WMMT2, skipping the non-transform computation
