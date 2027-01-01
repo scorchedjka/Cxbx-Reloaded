@@ -28,6 +28,7 @@
 
 #include <mutex>
 #include <optional>
+#include <cmath>
 
 #include "common/audio/XADPCM.h"
 #include "core/hle/DSOUND/XbDSoundTypes.h"
@@ -1342,6 +1343,44 @@ static inline HRESULT HybridDirectSoundBuffer_SetMixBinVolumes_8(
         int32_t Xb_volume = Xb_Voice->GetVolume() + Xb_Voice->GetHeadroom();
         hRet = HybridDirectSoundBuffer_SetVolume(pDSBuffer, Xb_volume, EmuFlags,
                                                     Xb_volumeMixBin, Xb_Voice);
+
+        // Xbox 3D/panning is often expressed as independent front-left/right mixbin
+        // volumes. Host buffers without CTRL3D can only pan, so map the L/R balance.
+        DSBCAPS caps = {};
+        caps.dwSize = sizeof(caps);
+        if (SUCCEEDED(pDSBuffer->GetCaps(&caps)) && (caps.dwFlags & DSBCAPS_CTRLPAN)) {
+            auto MixBinMillibelsToAmplitude = [](LONG millibels) -> float {
+                if (millibels <= DSBVOLUME_MIN) {
+                    return 0.0f;
+                }
+                return powf(10.0f, millibels / 2000.0f);
+            };
+
+            LONG leftMb = DSBVOLUME_MIN;
+            LONG rightMb = DSBVOLUME_MIN;
+            bool haveLeft = false;
+            bool haveRight = false;
+            for (unsigned i = 0; i < Xb_VoiceProperties.dwMixBinCount; i++) {
+                const auto& mixBin = Xb_VoiceProperties.MixBinVolumePairs[i];
+                if (mixBin.dwMixBin == XDSMIXBIN_FRONT_LEFT) {
+                    leftMb = mixBin.lVolume;
+                    haveLeft = true;
+                } else if (mixBin.dwMixBin == XDSMIXBIN_FRONT_RIGHT) {
+                    rightMb = mixBin.lVolume;
+                    haveRight = true;
+                }
+            }
+
+            if (haveLeft || haveRight) {
+                const float leftAmp = MixBinMillibelsToAmplitude(haveLeft ? leftMb : rightMb);
+                const float rightAmp = MixBinMillibelsToAmplitude(haveRight ? rightMb : leftMb);
+                LONG pan = DSBPAN_CENTER;
+                if (leftAmp + rightAmp > 0.0f) {
+                    pan = (LONG)(((rightAmp - leftAmp) / (rightAmp + leftAmp)) * DSBPAN_RIGHT);
+                }
+                pDSBuffer->SetPan(pan);
+            }
+        }
     }
 
     return hRet;
