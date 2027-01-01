@@ -1476,7 +1476,19 @@ void CxbxImpl_LoadVertexShader(DWORD Handle, DWORD Address)
 		case NV2A_VP_UPLOAD_CONST(0): { // = 0x00000B80
 			if ((nrDWORDS & 3) != 0) LOG_TEST_CASE("NV2A_VP_UPLOAD_CONST arguments should be a multiple of 4!");
 			unsigned nrConstants = nrDWORDS / X_VSH_INSTRUCTION_SIZE;
-			// TODO : FIXME : Implement and call SetVertexShaderConstants(pNV2ATokens, ConstantAddress, nrConstants);
+			// ProgramAndConstants streams upload NV2A constant slots (0..191).
+			// Host HLSL maps Xbox c[-96..95] onto those same slots, so skinning
+			// shaders that restore constants through LoadVertexShader need this copy.
+			if (ConstantAddress + nrConstants > X_D3DVS_CONSTREG_COUNT) {
+				LOG_TEST_CASE("LoadVertexShader constant upload out of range");
+			} else {
+				float* constant_floats = CxbxGetVertexShaderConstantFloat4Ptr(ConstantAddress);
+				memcpy(constant_floats, pNV2ATokens, nrConstants * 4 * sizeof(float));
+				bool* dirty_flags = CxbxGetVertexShaderConstantsDirtyFlags();
+				for (unsigned i = 0; i < nrConstants; i++) {
+					dirty_flags[ConstantAddress + i] = true;
+				}
+			}
 			ConstantAddress += nrConstants;
 			break;
 		}
