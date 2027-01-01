@@ -227,6 +227,13 @@ xbox::hresult_xt WINAPI xbox::EMUPATCH(DirectSoundCreateBuffer)
         GeneratePCMFormat(DSBufferDesc, pdsbd->lpwfxFormat, (DWORD &)pdsbd->dwFlags, pEmuBuffer->EmuFlags, pdsbd->dwBufferBytes,
                           &pEmuBuffer->X_BufferCache, pEmuBuffer->X_BufferCacheSize, pEmuBuffer->Xb_VoiceProperties, pdsbd->mixBinsOutput,
                           pHybridBuffer->p_CDSVoice);
+        // Xbox titles can issue SetPosition on mono voices whose buffer flags omit
+        // CTRL3D. Host DirectSound only exposes IDirectSound3DBuffer when the
+        // buffer was created with CTRL3D, and 3D buffers must be mono.
+        if (DSBufferDesc.lpwfxFormat != nullptr && DSBufferDesc.lpwfxFormat->nChannels == 1) {
+            DSBufferDesc.dwFlags &= ~DSBCAPS_CTRLPAN;
+            DSBufferDesc.dwFlags |= DSBCAPS_CTRL3D;
+        }
         pEmuBuffer->EmuBufferDesc = DSBufferDesc;
 
         EmuLog(LOG_LEVEL::DEBUG, "DirectSoundCreateBuffer: bytes := 0x%08X", pEmuBuffer->EmuBufferDesc.dwBufferBytes);
@@ -242,7 +249,7 @@ xbox::hresult_xt WINAPI xbox::EMUPATCH(DirectSoundCreateBuffer)
             CxbxrAbort("DSB: DSoundBufferCreate error: %s", output.str().c_str());
         }
         else {
-            if (pdsbd->dwFlags & DSBCAPS_CTRL3D) {
+            if (DSBufferDesc.dwFlags & DSBCAPS_CTRL3D) {
                 DSound3DBufferCreate(pEmuBuffer->EmuDirectSoundBuffer8, pEmuBuffer->EmuDirectSound3DBuffer8);
             }
 
