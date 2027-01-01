@@ -204,11 +204,6 @@ xbox::hresult_xt WINAPI xbox::EMUPATCH(DirectSoundCreateBuffer)
         DSBufferDesc.dwSize = sizeof(DSBUFFERDESC);
         DSBufferDesc.dwFlags = (pdsbd->dwFlags & dwAcceptableMask) | DSBCAPS_CTRLVOLUME | DSBCAPS_GETCURRENTPOSITION2 | DSBCAPS_CTRLFREQUENCY |
             (g_XBAudio.mute_on_unfocus ? 0 : DSBCAPS_GLOBALFOCUS);
-        // Non-3D voices are positioned on Xbox by per-speaker mixbin volumes.
-        // Host DirectSound needs CTRLPAN to reproduce that stereo placement.
-        if ((DSBufferDesc.dwFlags & DSBCAPS_CTRL3D) == 0) {
-            DSBufferDesc.dwFlags |= DSBCAPS_CTRLPAN;
-        }
 
         // HACK: Hot fix for titles not giving CTRL3D flag. Xbox might accept it, however the host does not.
         if ((pdsbd->dwFlags & DSBCAPS_MUTE3DATMAXDISTANCE) > 0 && (pdsbd->dwFlags & DSBCAPS_CTRL3D) == 0) {

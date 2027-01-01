@@ -212,14 +212,6 @@ xbox::hresult_xt WINAPI xbox::EMUPATCH(DirectSoundCreate)
             CxbxrAbort("Creating primary 3D Listener for DirectSound Failed!");
         }
 
-        // Host DirectSound only applies 3D listener/buffer processing while the
-        // primary buffer is playing. Without this, CTRL3D voices stay centered
-        // and unattenuated.
-        hRet = g_pDSoundPrimaryBuffer->Play(0, 0, DSBPLAY_LOOPING);
-        if (hRet != DS_OK) {
-            EmuLog(LOG_LEVEL::WARNING, "Failed to start DirectSound primary buffer for 3D processing: %X", hRet);
-        }
-
         initialized = true;
     }
 
