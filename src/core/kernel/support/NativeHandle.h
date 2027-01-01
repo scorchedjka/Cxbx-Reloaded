@@ -32,6 +32,9 @@
 // Use GetObjectNativeHandle if certain object type is fully implemented, otherwise use GetNativeHandle instead.
 template<bool NoConversion = false> std::optional<HANDLE> GetNativeHandle(xbox::HANDLE xhandle);
 
+// Convert an Xbox Ob handle to its host handle. Native dispatcher handles pass through unchanged.
+HANDLE ResolveNativeHandle(xbox::HANDLE xhandle);
+
 template<bool PartitionConversion = false> void RegisterXboxObject(xbox::PVOID xobject, HANDLE nhandle);
 void RemoveXboxObject(xbox::PVOID xobject);
 // Use GetObjectNativeHandle if certain object type is fully implemented, otherwise use GetNativeHandle instead.

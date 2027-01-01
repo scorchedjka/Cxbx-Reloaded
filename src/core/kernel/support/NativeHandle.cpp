@@ -189,6 +189,19 @@ std::optional<HANDLE> GetNativeHandle(xbox::HANDLE xhandle)
 template std::optional<HANDLE> GetNativeHandle<true>(xbox::HANDLE xhandle);
 template std::optional<HANDLE> GetNativeHandle<false>(xbox::HANDLE xhandle);
 
+HANDLE ResolveNativeHandle(xbox::HANDLE xhandle)
+{
+	if (xhandle == nullptr) {
+		return xhandle;
+	}
+
+	if (const auto& nativeHandle = GetNativeHandle(xhandle)) {
+		return *nativeHandle;
+	}
+
+	return xhandle;
+}
+
 template<bool PartitionConversion>
 void RegisterXboxObject(xbox::PVOID xobject, HANDLE nhandle)
 {

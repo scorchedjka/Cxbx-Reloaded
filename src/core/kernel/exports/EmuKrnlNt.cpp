@@ -64,6 +64,19 @@ namespace NtDll
 xbox::RTL_CRITICAL_SECTION xbox::NtSystemTimeCritSec;
 
 // Source: ReactOS, modified for xbox compatibility layer
+// Create a host dispatcher object, wrap it in an Xbox Ob object, and return an Ob handle.
+// Titles and XAPI call ObReferenceObjectByHandle on event/mutant handles; returning a raw
+// Windows handle makes that lookup fail with STATUS_INVALID_HANDLE.
+static xbox::ntstatus_xt InsertNativeDispatcherObject(
+	xbox::PVOID Object,
+	xbox::POBJECT_ATTRIBUTES ObjectAttributes,
+	HANDLE NativeHandle,
+	xbox::PHANDLE OutHandle)
+{
+	RegisterXboxObject(Object, NativeHandle);
+	return xbox::ObInsertObject(Object, ObjectAttributes, 0, OutHandle);
+}
+
 xbox::ntstatus_xt xbox::NtMakeTemporaryObject(
 	IN HANDLE Handle
 )
@@ -159,7 +172,7 @@ XBSYSAPI EXPORTNUM(185) xbox::ntstatus_xt NTAPI xbox::NtCancelTimer
 	// redirect to Windows NT
 	// TODO : Untested
 	NTSTATUS ret = NtDll::NtCancelTimer(
-		TimerHandle,
+		ResolveNativeHandle(TimerHandle),
 		/*OUT*/CurrentState);
 
 	if (FAILED(ret))
@@ -178,7 +191,7 @@ XBSYSAPI EXPORTNUM(186) xbox::ntstatus_xt NTAPI xbox::NtClearEvent
 {
 	LOG_FUNC_ONE_ARG(EventHandle);
 
-	NTSTATUS ret = NtDll::NtClearEvent(EventHandle);
+	NTSTATUS ret = NtDll::NtClearEvent(ResolveNativeHandle(EventHandle));
 
 	if (FAILED(ret))
 		EmuLog(LOG_LEVEL::WARNING, "NtClearEvent Failed!");
@@ -210,15 +223,8 @@ XBSYSAPI EXPORTNUM(187) xbox::ntstatus_xt NTAPI xbox::NtClose
 		ObfDereferenceObject(Object);
 		result = ObpClose(Handle);
 	}
-	// Otherwise, it could be native handle
-	// What has not been managed by Ob:
-	// * Mutant
-	// * Semaphore
-	// * Fiber(?)
-	// * Event
-	// * Timer
-	// * What else?
-	// TODO: Remove "else if" statement once all items from list above is done.
+	// Otherwise, it could be a leftover native handle that was never wrapped by Ob.
+	// Fiber handles may still take this path.
 	else if (DWORD flags = 0; GetHandleInformation(Handle, &flags)) {
 		result = NtDll::NtClose(Handle);
 	}
@@ -270,40 +276,22 @@ XBSYSAPI EXPORTNUM(189) xbox::ntstatus_xt NTAPI xbox::NtCreateEvent
 		LOG_FUNC_END;
 
 	ntstatus_xt result;
-#ifdef CXBX_KERNEL_REWORK_ENABLED
 	if ((EventType != NotificationEvent) && (EventType != SynchronizationEvent)) {
-		result = STATUS_INVALID_PARAMETER;
+		RETURN(STATUS_INVALID_PARAMETER);
 	}
-	else {
-		PKEVENT Event;
 
-		result = ObCreateObject(&ExEventObjectType, ObjectAttributes, sizeof(KEVENT), (PVOID *)&Event);
-		if (X_NT_SUCCESS(result)) {
-			KeInitializeEvent(Event, EventType, InitialState);
-			result = ObInsertObject(Event, ObjectAttributes, 0, EventHandle);
-		}
-	}
-#else
-
-	LOG_INCOMPLETE(); // TODO : Verify arguments, use ObCreateObject, KeInitializeEvent and ObInsertObject instead of this:
-
-	// initialize object attributes
 	NativeObjectAttributes nativeObjectAttributes;
 	CxbxObjectAttributesToNT(ObjectAttributes, /*var*/nativeObjectAttributes);
 
-	// TODO : Is this the correct ACCESS_MASK? :
 	const ACCESS_MASK DesiredAccess = EVENT_ALL_ACCESS;
+	HANDLE NativeHandle = NULL;
 
-	// redirect to Win2k/XP
 	result = NtDll::NtCreateEvent(
-		/*OUT*/EventHandle,
+		&NativeHandle,
 		DesiredAccess,
 		nativeObjectAttributes.NtObjAttrPtr,
 		(NtDll::EVENT_TYPE)EventType,
 		InitialState);
-
-	// TODO : Instead of the above, we should consider using the Ke*Event APIs, but
-	// that would require us to create the event's kernel object with the Ob* api's too!
 
 	if (FAILED(result))
 	{
@@ -312,20 +300,30 @@ XBSYSAPI EXPORTNUM(189) xbox::ntstatus_xt NTAPI xbox::NtCreateEvent
 		// If it fails, try again but without the object attributes stucture
 		// This fixes Panzer Dragoon games on non-Vista OSes.
 		result = NtDll::NtCreateEvent(
-			/*OUT*/EventHandle,
+			&NativeHandle,
 			DesiredAccess,
-			/*nativeObjectAttributes.NtObjAttrPtr*/ NULL,
+			NULL,
 			(NtDll::EVENT_TYPE)EventType,
 			InitialState);
-
-		if(FAILED(result))
-			EmuLog(LOG_LEVEL::WARNING, "NtCreateEvent Failed!");
-		else
-			EmuLog(LOG_LEVEL::DEBUG, "NtCreateEvent EventHandle = 0x%.8X", *EventHandle);
 	}
-	else
+
+	if (FAILED(result)) {
+		EmuLog(LOG_LEVEL::WARNING, "NtCreateEvent Failed!");
+		RETURN(result);
+	}
+
+	PKEVENT Event;
+	result = ObCreateObject(&ExEventObjectType, ObjectAttributes, sizeof(KEVENT), (PVOID *)&Event);
+	if (!X_NT_SUCCESS(result)) {
+		NtDll::NtClose(NativeHandle);
+		RETURN(result);
+	}
+
+	KeInitializeEvent(Event, EventType, InitialState);
+	result = InsertNativeDispatcherObject(Event, ObjectAttributes, NativeHandle, EventHandle);
+	if (X_NT_SUCCESS(result)) {
 		EmuLog(LOG_LEVEL::DEBUG, "NtCreateEvent EventHandle = 0x%.8X", *EventHandle);
-#endif
+	}
 
 	RETURN(result);
 }
@@ -400,36 +398,14 @@ XBSYSAPI EXPORTNUM(192) xbox::ntstatus_xt NTAPI xbox::NtCreateMutant
 		LOG_FUNC_ARG(InitialOwner)
 		LOG_FUNC_END;
 
-/*
-	NTSTATUS Status;
-
-	if (!verify arguments) {
-		Status = STATUS_INVALID_PARAMETER;
-	}
-	else {
-		PKMUTANT Mutant;
-
-		Status = ObCreateObject(&ExMutantObjectType, ObjectAttributes, sizeof(KMUTANT), (PVOID *)&Mutant);
-		if (X_NT_SUCCESS(Status)) {
-			KeInitializeMutant(Mutant, InitialOwner);
-			Status = ObInsertObject(Mutant, ObjectAttributes, 0, /*OUT* /MutantHandle);
-		}
-	}
-
-	RETURN(Status);
-*/
-	LOG_INCOMPLETE(); // TODO : Verify arguments, use ObCreateObject, KeInitializeMutant and ObInsertObject instead of this:
-
-	// initialize object attributes
 	NativeObjectAttributes nativeObjectAttributes;
 	CxbxObjectAttributesToNT(ObjectAttributes, /*var*/nativeObjectAttributes);
 
-	// TODO : Is this the correct ACCESS_MASK? :
 	const ACCESS_MASK DesiredAccess = MUTANT_ALL_ACCESS;
+	HANDLE NativeHandle = NULL;
 
-	// redirect to Windows Nt
 	NTSTATUS ret = NtDll::NtCreateMutant(
-		/*OUT*/MutantHandle, 
+		&NativeHandle,
 		DesiredAccess,
 		nativeObjectAttributes.NtObjAttrPtr,
 		InitialOwner);
@@ -438,22 +414,32 @@ XBSYSAPI EXPORTNUM(192) xbox::ntstatus_xt NTAPI xbox::NtCreateMutant
 	{
 		EmuLog(LOG_LEVEL::WARNING, "Trying fallback (without object attributes)...\nError code 0x%X", ret);
 
-		// If it fails, try again but without the object attributes stucture
 		ret = NtDll::NtCreateMutant(
-			/*OUT*/MutantHandle, 
+			&NativeHandle,
 			DesiredAccess,
-			/*nativeObjectAttributes.NtObjAttrPtr*/ NULL,
+			NULL,
 			InitialOwner);
-
-		if(FAILED(ret))
-			EmuLog(LOG_LEVEL::WARNING, "NtCreateMutant Failed!");
-		else
-			EmuLog(LOG_LEVEL::DEBUG, "NtCreateMutant MutantHandle = 0x%.8X", *MutantHandle);
 	}
-	else
-		EmuLog(LOG_LEVEL::DEBUG, "NtCreateMutant MutantHandle = 0x%.8X", *MutantHandle);
 
-	RETURN(ret);
+	if (FAILED(ret)) {
+		EmuLog(LOG_LEVEL::WARNING, "NtCreateMutant Failed!");
+		RETURN(ret);
+	}
+
+	PKMUTANT Mutant;
+	ntstatus_xt result = ObCreateObject(&ExMutantObjectType, ObjectAttributes, sizeof(KMUTANT), (PVOID *)&Mutant);
+	if (!X_NT_SUCCESS(result)) {
+		NtDll::NtClose(NativeHandle);
+		RETURN(result);
+	}
+
+	KeInitializeMutant(Mutant, InitialOwner);
+	result = InsertNativeDispatcherObject(Mutant, ObjectAttributes, NativeHandle, MutantHandle);
+	if (X_NT_SUCCESS(result)) {
+		EmuLog(LOG_LEVEL::DEBUG, "NtCreateMutant MutantHandle = 0x%.8X", *MutantHandle);
+	}
+
+	RETURN(result);
 }
 
 // ******************************************************************
@@ -474,35 +460,14 @@ XBSYSAPI EXPORTNUM(193) xbox::ntstatus_xt NTAPI xbox::NtCreateSemaphore
 		LOG_FUNC_ARG(MaximumCount)
 		LOG_FUNC_END;
 
-/*
-	NTSTATUS Status;
-
-	if (!verify arguments) {
-		Status = STATUS_INVALID_PARAMETER;
-	}
-	else {
-		PKSEMAPHORE Semaphore;
-
-		Status = ObCreateObject(&ExSemaphoreObjectType, ObjectAttributes, sizeof(KSEMAPHORE), (PVOID *)&Semaphore);
-		if (X_NT_SUCCESS(Status)) {
-			KeInitializeSemaphore(Semaphore, InitialCount, /*Limit=* /MaximumCount);
-			Status = ObInsertObject(Semaphore, ObjectAttributes, 0, /*OUT* /SemaphoreHandle);
-		}
-	}
-
-	RETURN(Status);
-*/
-	LOG_INCOMPLETE(); // TODO : Verify arguments, use ObCreateObject, KeInitializeSemaphore and ObInsertObject instead of this:
-
-	// TODO : Is this the correct ACCESS_MASK? :
 	const ACCESS_MASK DesiredAccess = SEMAPHORE_ALL_ACCESS;
 
 	NativeObjectAttributes nativeObjectAttributes;
 	CxbxObjectAttributesToNT(ObjectAttributes, nativeObjectAttributes);
 
-	// redirect to Win2k/XP
+	HANDLE NativeHandle = NULL;
 	NTSTATUS ret = NtDll::NtCreateSemaphore(
-		/*OUT*/SemaphoreHandle,
+		&NativeHandle,
 		DesiredAccess,
 		(NtDll::POBJECT_ATTRIBUTES)nativeObjectAttributes.NtObjAttrPtr,
 		InitialCount,
@@ -512,23 +477,33 @@ XBSYSAPI EXPORTNUM(193) xbox::ntstatus_xt NTAPI xbox::NtCreateSemaphore
 	{
 		EmuLog(LOG_LEVEL::WARNING, "Trying fallback (without object attributes)...\nError code 0x%X", ret);
 
-		// If it fails, try again but without the object attributes stucture
 		ret = NtDll::NtCreateSemaphore(
-			/*OUT*/SemaphoreHandle,
+			&NativeHandle,
 			DesiredAccess,
-			/*(NtDll::POBJECT_ATTRIBUTES)nativeObjectAttributes.NtObjAttrPtr*/ NULL,
+			NULL,
 			InitialCount,
 			MaximumCount);
-
-		if(FAILED(ret))
-			EmuLog(LOG_LEVEL::WARNING, "NtCreateSemaphore failed!");
-		else
-			EmuLog(LOG_LEVEL::DEBUG, "NtCreateSemaphore SemaphoreHandle = 0x%.8X", *SemaphoreHandle);
 	}
-	else
-		EmuLog(LOG_LEVEL::DEBUG, "NtCreateSemaphore SemaphoreHandle = 0x%.8X", *SemaphoreHandle);
 
-	RETURN(ret);
+	if (FAILED(ret)) {
+		EmuLog(LOG_LEVEL::WARNING, "NtCreateSemaphore failed!");
+		RETURN(ret);
+	}
+
+	PKSEMAPHORE Semaphore;
+	ntstatus_xt result = ObCreateObject(&ExSemaphoreObjectType, ObjectAttributes, sizeof(KSEMAPHORE), (PVOID *)&Semaphore);
+	if (!X_NT_SUCCESS(result)) {
+		NtDll::NtClose(NativeHandle);
+		RETURN(result);
+	}
+
+	KeInitializeSemaphore(Semaphore, InitialCount, MaximumCount);
+	result = InsertNativeDispatcherObject(Semaphore, ObjectAttributes, NativeHandle, SemaphoreHandle);
+	if (X_NT_SUCCESS(result)) {
+		EmuLog(LOG_LEVEL::DEBUG, "NtCreateSemaphore SemaphoreHandle = 0x%.8X", *SemaphoreHandle);
+	}
+
+	RETURN(result);
 }
 
 // ******************************************************************
@@ -547,48 +522,39 @@ XBSYSAPI EXPORTNUM(194) xbox::ntstatus_xt NTAPI xbox::NtCreateTimer
 		LOG_FUNC_ARG(TimerType)
 		LOG_FUNC_END;
 
-/*
-	NTSTATUS Status;
-
-	if (!verify arguments) {
-		Status = STATUS_INVALID_PARAMETER;
-	}
-	else {
-		PKTIMER Timer;
-
-		Status = ObCreateObject(&ExTimerType, ObjectAttributes, sizeof(KTIMER), (PVOID *)&Timer);
-		if (X_NT_SUCCESS(Status)) {
-			KeInitializeTimerEx(Timer, TimerType);
-			Status = ObInsertObject(Timer, ObjectAttributes, 0, /*OUT* /TimerHandle);
-		}
-	}
-
-	RETURN(Status);
-*/
-	LOG_INCOMPLETE(); // TODO : Verify arguments, use ObCreateObject, KeInitializeTimerEx and ObInsertObject instead of this:
-
-	// TODO : Is this the correct ACCESS_MASK? :
 	const ACCESS_MASK DesiredAccess = TIMER_ALL_ACCESS;
 
 	NativeObjectAttributes nativeObjectAttributes;
 	CxbxObjectAttributesToNT(ObjectAttributes, nativeObjectAttributes);
 
-	// redirect to Windows NT
-	// TODO : Untested
+	HANDLE NativeHandle = NULL;
 	NTSTATUS ret = NtDll::NtCreateTimer
 	(
-		/*OUT*/TimerHandle,
+		&NativeHandle,
 		DesiredAccess,
 		(NtDll::POBJECT_ATTRIBUTES)nativeObjectAttributes.NtObjAttrPtr,
 		(NtDll::TIMER_TYPE)TimerType
 	);
 
-	if (FAILED(ret))
+	if (FAILED(ret)) {
 		EmuLog(LOG_LEVEL::WARNING, "NtCreateTimer failed!");
-	else
-		EmuLog(LOG_LEVEL::DEBUG, "NtCreateTimer TimerHandle = 0x%.8X", *TimerHandle);
+		RETURN(ret);
+	}
 
-	RETURN(ret);
+	PKTIMER Timer;
+	ntstatus_xt result = ObCreateObject(&ExTimerObjectType, ObjectAttributes, sizeof(KTIMER), (PVOID *)&Timer);
+	if (!X_NT_SUCCESS(result)) {
+		NtDll::NtClose(NativeHandle);
+		RETURN(result);
+	}
+
+	KeInitializeTimerEx(Timer, TimerType);
+	result = InsertNativeDispatcherObject(Timer, ObjectAttributes, NativeHandle, TimerHandle);
+	if (X_NT_SUCCESS(result)) {
+		EmuLog(LOG_LEVEL::DEBUG, "NtCreateTimer TimerHandle = 0x%.8X", *TimerHandle);
+	}
+
+	RETURN(result);
 }
 
 // ******************************************************************
@@ -662,7 +628,6 @@ namespace xbox {
 
 		/* Check for an event */
 		if (Event) {
-#if ENABLE_OB_EVENT // TODO: Enable this block once event handle is handled by xbox's end.
 			/* Reference it */
 			PKEVENT EventObject;
 			result = ObReferenceObjectByHandle(Event, &ExEventObjectType, reinterpret_cast<PVOID*>(&EventObject));
@@ -673,10 +638,8 @@ namespace xbox {
 			}
 
 			/* Clear it */
-			NtClearEvent(EventObject);
-#else // Forward native handle
-			NtClearEvent(Event);
-#endif
+			KeResetEvent(EventObject);
+			ObfDereferenceObject(EventObject);
 		}
 
 		// ...
@@ -1137,7 +1100,7 @@ XBSYSAPI EXPORTNUM(205) xbox::ntstatus_xt NTAPI xbox::NtPulseEvent
 	// redirect to Windows NT
 	// TODO : Untested
 	NTSTATUS ret = NtDll::NtPulseEvent(
-		EventHandle, 
+		ResolveNativeHandle(EventHandle),
 		/*OUT*/(::PLONG)(PreviousState));
 
 	if (FAILED(ret))
@@ -1275,7 +1238,7 @@ XBSYSAPI EXPORTNUM(207) xbox::ntstatus_xt NTAPI xbox::NtQueryDirectoryFile
 
 		ret = NtDll::NtQueryDirectoryFile(
 			*nFileHandle,
-			Event, 
+			ResolveNativeHandle(Event),
 			(NtDll::PIO_APC_ROUTINE)ApcRoutine,
 			ApcContext,
 			(NtDll::IO_STATUS_BLOCK*)IoStatusBlock, 
@@ -1350,7 +1313,7 @@ XBSYSAPI EXPORTNUM(209) xbox::ntstatus_xt NTAPI xbox::NtQueryEvent
 		LOG_FUNC_END;
 
 	NTSTATUS ret = NtDll::NtQueryEvent(
-		(NtDll::HANDLE)EventHandle,
+		(NtDll::HANDLE)ResolveNativeHandle(EventHandle),
 		/*EventInformationClass*/NtDll::EVENT_INFORMATION_CLASS::EventBasicInformation,
 		EventInformation,
 		sizeof(EVENT_BASIC_INFORMATION),
@@ -1653,7 +1616,7 @@ XBSYSAPI EXPORTNUM(216) xbox::ntstatus_xt NTAPI xbox::NtQueryTimer
 	// redirect to Windows NT
 	// TODO : Untested
 	NTSTATUS ret = NtDll::NtQueryTimer(
-		TimerHandle,
+		ResolveNativeHandle(TimerHandle),
 		/*TIMER_INFORMATION_CLASS*/NtDll::TimerBasicInformation,
 		/*OUT*/TimerInformation,
 		/*TimerInformationLength=*/sizeof(TIMER_BASIC_INFORMATION),
@@ -1991,7 +1954,7 @@ XBSYSAPI EXPORTNUM(219) xbox::ntstatus_xt NTAPI xbox::NtReadFile
 	if (const auto& nFileHandle = GetObjectNativeHandle(FileObject)) {
 		result = NtDll::NtReadFile(
 			*nFileHandle,
-			Event,
+			ResolveNativeHandle(Event),
 			ApcRoutine,
 			ApcContext,
 			IoStatusBlock,
@@ -2058,7 +2021,7 @@ XBSYSAPI EXPORTNUM(221) xbox::ntstatus_xt NTAPI xbox::NtReleaseMutant
 		LOG_FUNC_END;
 
 	// redirect to NtCreateMutant
-	NTSTATUS ret = NtDll::NtReleaseMutant(MutantHandle, (::PLONG)(PreviousCount));
+	NTSTATUS ret = NtDll::NtReleaseMutant(ResolveNativeHandle(MutantHandle), (::PLONG)(PreviousCount));
 
 	if (FAILED(ret))
 		EmuLog(LOG_LEVEL::WARNING, "NtReleaseMutant Failed!");
@@ -2083,7 +2046,7 @@ XBSYSAPI EXPORTNUM(222) xbox::ntstatus_xt NTAPI xbox::NtReleaseSemaphore
 		LOG_FUNC_END;
 
 	NTSTATUS ret = NtDll::NtReleaseSemaphore(
-		SemaphoreHandle, 
+		ResolveNativeHandle(SemaphoreHandle),
 		ReleaseCount, 
 		(::PULONG)PreviousCount);
 
@@ -2163,7 +2126,7 @@ XBSYSAPI EXPORTNUM(225) xbox::ntstatus_xt NTAPI xbox::NtSetEvent
 		LOG_FUNC_END;
 
 	NTSTATUS ret = NtDll::NtSetEvent(
-		EventHandle, 
+		ResolveNativeHandle(EventHandle),
 		(::PLONG)(PreviousState));
 
 	if (FAILED(ret))
@@ -2513,7 +2476,7 @@ XBSYSAPI EXPORTNUM(229) xbox::ntstatus_xt NTAPI xbox::NtSetTimerEx
 	// redirect to Windows NT
 	// TODO : Untested
 	NTSTATUS ret = NtDll::NtSetTimer(
-		TimerHandle,
+		ResolveNativeHandle(TimerHandle),
 		(NtDll::PLARGE_INTEGER)DueTime,
 		(NtDll::PTIMER_APC_ROUTINE)TimerApcRoutine,
 		(NtDll::PVOID)TimerContext,
@@ -2819,7 +2782,7 @@ XBSYSAPI EXPORTNUM(236) xbox::ntstatus_xt NTAPI xbox::NtWriteFile
 	if (const auto& nFileHandle = GetObjectNativeHandle(FileObject)) {
 		result = NtDll::NtWriteFile(
 			*nFileHandle,
-			Event,
+			ResolveNativeHandle(Event),
 			ApcRoutine,
 			ApcContext,
 			IoStatusBlock,

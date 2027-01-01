@@ -1416,6 +1416,10 @@ XBSYSAPI EXPORTNUM(123) xbox::long_xt NTAPI xbox::KePulseEvent
 
 	Event->Header.SignalState = 0;
 
+	if (const auto& nativeHandle = GetObjectNativeHandle<false>(Event)) {
+		NtDll::NtPulseEvent(*nativeHandle, nullptr);
+	}
+
 	if (Wait != FALSE) {
 		PRKTHREAD Thread = KeGetCurrentThread();
 		Thread->WaitIrql = OldIrql;
@@ -1780,6 +1784,10 @@ XBSYSAPI EXPORTNUM(138) xbox::long_xt NTAPI xbox::KeResetEvent
 	LONG OldState = Event->Header.SignalState;
 	Event->Header.SignalState = 0;
 
+	if (const auto& nativeHandle = GetObjectNativeHandle<false>(Event)) {
+		NtDll::NtResetEvent(*nativeHandle, nullptr);
+	}
+
 	KiUnlockDispatcherDatabase(OldIrql);
 	return OldState;	
 }
@@ -1964,6 +1972,10 @@ XBSYSAPI EXPORTNUM(145) xbox::long_xt NTAPI xbox::KeSetEvent
 		}
 	}
 
+	if (const auto& nativeHandle = GetObjectNativeHandle<false>(Event)) {
+		NtDll::NtSetEvent(*nativeHandle, nullptr);
+	}
+
 	if (Wait != FALSE) {
 		PRKTHREAD Thread = KeGetCurrentThread();
 		Thread->WaitNext = Wait;
@@ -2011,6 +2023,10 @@ XBSYSAPI EXPORTNUM(146) xbox::void_xt NTAPI xbox::KeSetEventBoostPriority
 		KiUnwaitThread(WaitThread, X_STATUS_SUCCESS, 1);
 	}
 	KiWaitListUnlock();
+
+	if (const auto& nativeHandle = GetObjectNativeHandle<false>(Event)) {
+		NtDll::NtSetEvent(*nativeHandle, nullptr);
+	}
 
 	KiUnlockDispatcherDatabase(OldIrql);
 }
