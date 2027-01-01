@@ -5325,6 +5325,78 @@ xbox::void_xt WINAPI xbox::EMUPATCH(D3DDevice_CopyRects)
     }
 }
 
+// Present path: copy the Xbox backbuffer onto the host backbuffer.
+// ColorFill has already painted the host target black, so a failed blit
+// leaves the window black. StretchRect can fail when the source is still
+// bound as the current render target, when the destination rect is stale
+// after a resize, or when a driver rejects a format/filter combination.
+static HRESULT CxbxBlitXboxBackBufferToHost(
+	IDirect3DSurface* pXboxBackBufferHostSurface,
+	IDirect3DSurface* pCurrentHostBackBuffer,
+	const RECT& dest,
+	D3DTEXTUREFILTERTYPE filter)
+{
+	IDirect3DSurface* pBoundRT = nullptr;
+	bool bUnboundSource = false;
+	if (SUCCEEDED(g_pD3DDevice->GetRenderTarget(0, &pBoundRT)) && pBoundRT != nullptr) {
+		if (pBoundRT == pXboxBackBufferHostSurface) {
+			if (SUCCEEDED(g_pD3DDevice->SetRenderTarget(0, pCurrentHostBackBuffer))) {
+				bUnboundSource = true;
+			}
+		}
+	}
+
+	HRESULT hRet = g_pD3DDevice->StretchRect(
+		pXboxBackBufferHostSurface,
+		nullptr,
+		pCurrentHostBackBuffer,
+		&dest,
+		filter);
+
+	if (FAILED(hRet) && filter != D3DTEXF_NONE) {
+		hRet = g_pD3DDevice->StretchRect(
+			pXboxBackBufferHostSurface,
+			nullptr,
+			pCurrentHostBackBuffer,
+			&dest,
+			D3DTEXF_NONE);
+	}
+
+	if (FAILED(hRet)) {
+		D3DSURFACE_DESC srcDesc = {};
+		D3DSURFACE_DESC dstDesc = {};
+		pXboxBackBufferHostSurface->GetDesc(&srcDesc);
+		pCurrentHostBackBuffer->GetDesc(&dstDesc);
+
+		RECT source = { 0, 0, (LONG)srcDesc.Width, (LONG)srcDesc.Height };
+		HRESULT hFallback = D3DXLoadSurfaceFromSurface(
+			pCurrentHostBackBuffer, nullptr, &dest,
+			pXboxBackBufferHostSurface, nullptr, &source,
+			D3DTEXF_LINEAR, 0);
+
+		EmuLog(LOG_LEVEL::WARNING,
+			"Couldn't blit Xbox BackBuffer to host BackBuffer : %X (src %ux%u fmt %u usage 0x%X, dst %ux%u fmt %u, dest {%d,%d,%d,%d}, fallback %X)",
+			hRet,
+			srcDesc.Width, srcDesc.Height, srcDesc.Format, srcDesc.Usage,
+			dstDesc.Width, dstDesc.Height, dstDesc.Format,
+			dest.left, dest.top, dest.right, dest.bottom,
+			hFallback);
+
+		if (SUCCEEDED(hFallback)) {
+			hRet = hFallback;
+		}
+	}
+
+	if (bUnboundSource && pBoundRT != nullptr) {
+		g_pD3DDevice->SetRenderTarget(0, pBoundRT);
+	}
+	if (pBoundRT != nullptr) {
+		pBoundRT->Release();
+	}
+
+	return hRet;
+}
+
 #define CXBX_SWAP_PRESENT_FORWARD (256 + X_D3DSWAP_FINISH + X_D3DSWAP_COPY) // = CxbxPresentForwardMarker + D3DSWAP_FINISH + D3DSWAP_COPY
 
 // ******************************************************************
@@ -5426,6 +5498,19 @@ xbox::dword_xt WINAPI xbox::EMUPATCH(D3DDevice_Swap)
 	if (hRet == D3D_OK) {
 		assert(pCurrentHostBackBuffer != nullptr);
 
+		// Keep the cached host backbuffer description in sync with the surface we
+		// are about to present. A stale size makes the StretchRect dest rect fall
+		// outside the real backbuffer, which fails the blit and leaves a black frame.
+		if (SUCCEEDED(pCurrentHostBackBuffer->GetDesc(&g_HostBackBufferDesc))
+			&& g_AspectRatioScaleWidth > 0 && g_AspectRatioScaleHeight > 0
+			&& g_HostBackBufferDesc.Height > 0) {
+			const auto imageAspect = (float)g_AspectRatioScaleWidth / (float)g_AspectRatioScaleHeight;
+			const auto screenAspect = (float)g_HostBackBufferDesc.Width / (float)g_HostBackBufferDesc.Height;
+			g_AspectRatioScale = screenAspect > imageAspect
+				? (float)g_HostBackBufferDesc.Height / (float)g_AspectRatioScaleHeight
+				: (float)g_HostBackBufferDesc.Width / (float)g_AspectRatioScaleWidth;
+		}
+
         // TODO: Implement a hot-key to change the filter?
         // Note: LoadSurfaceFilter Must be D3DTEXF_NONE, D3DTEXF_POINT or D3DTEXF_LINEAR
         // Before StretchRects we used D3DX_FILTER_POINT here, but that gave jagged edges in Dashboard.
@@ -5449,6 +5534,11 @@ xbox::dword_xt WINAPI xbox::EMUPATCH(D3DDevice_Swap)
             dest.right = (LONG)(dest.left + width);
             dest.bottom = (LONG)(dest.top + height);
 
+			if (dest.left < 0) dest.left = 0;
+			if (dest.top < 0) dest.top = 0;
+			if (dest.right > (LONG)g_HostBackBufferDesc.Width) dest.right = (LONG)g_HostBackBufferDesc.Width;
+			if (dest.bottom > (LONG)g_HostBackBufferDesc.Height) dest.bottom = (LONG)g_HostBackBufferDesc.Height;
+
             // Always clear the backbuffer to black before the StretchRect blit.
             // With D3DSWAPEFFECT_DISCARD, the driver (especially AMD) is permitted to
             // leave the backbuffer contents completely undefined after Present.
@@ -5458,17 +5548,16 @@ xbox::dword_xt WINAPI xbox::EMUPATCH(D3DDevice_Swap)
             // far cheaper than the visual corruption they prevent.
             g_pD3DDevice->ColorFill(pCurrentHostBackBuffer, nullptr, 0xFF000000);
 
-            // Blit Xbox BackBuffer to host BackBuffer
-            hRet = g_pD3DDevice->StretchRect(
-                /* pSourceSurface = */ pXboxBackBufferHostSurface,
-				/* pSourceRect = */ nullptr,
-                /* pDestSurface = */ pCurrentHostBackBuffer,
-                /* pDestRect = */ &dest,
-                /* Filter = */ LoadSurfaceFilter
-            );
-		
-			if (hRet != D3D_OK) {
-				EmuLog(LOG_LEVEL::WARNING, "Couldn't blit Xbox BackBuffer to host BackBuffer : %X", hRet);
+			if (dest.right > dest.left && dest.bottom > dest.top) {
+				CxbxBlitXboxBackBufferToHost(
+					pXboxBackBufferHostSurface,
+					pCurrentHostBackBuffer,
+					dest,
+					LoadSurfaceFilter);
+			} else {
+				EmuLog(LOG_LEVEL::WARNING, "Couldn't blit Xbox BackBuffer to host BackBuffer : empty dest rect {%d,%d,%d,%d} host %ux%u",
+					dest.left, dest.top, dest.right, dest.bottom,
+					g_HostBackBufferDesc.Width, g_HostBackBufferDesc.Height);
 			}
 		}
 
@@ -7963,23 +8052,17 @@ void CxbxUpdateHostTextures()
 	PERF_SCOPE(PERF_CAT_UPDATE_TEXTURES);
 	LOG_INIT; // Allows use of DEBUG_D3DRESULT
 
-	// Cache last-set host texture per stage to skip redundant SetTexture and GetHostBaseTexture calls.
-	// In heavy scenes (WMMT2 with 800+ draws), most draws share the same textures —
-	// this eliminates ~6000+ redundant D3D9 calls per frame and the associated resource lookups.
+	// Cache last-set host texture per stage to skip redundant SetTexture calls.
+	// Do not skip GetHostBaseTexture: palettized textures are reconverted there
+	// when SetPalette changes the stage palette, and CPU-written textures are
+	// rehashed there. Skipping that work leaves stale or black textures bound.
+	// Test case: Blood Wake (title screen / FMV can stay black if P8 palettes
+	// or in-place texture updates never reach the host).
 	static IDirect3DBaseTexture* s_lastHostTexture[xbox::X_D3DTS_STAGECOUNT] = {};
-	static xbox::X_D3DBaseTexture* s_lastXboxTexture[xbox::X_D3DTS_STAGECOUNT] = {};
-	static xbox::addr_xt s_lastXboxTextureData[xbox::X_D3DTS_STAGECOUNT] = {};
 
 	// Set the host texture for each stage
 	for (int stage = 0; stage < xbox::X_D3DTS_STAGECOUNT; stage++) {
 		auto pXboxBaseTexture = g_pXbox_SetTexture[stage];
-
-		// Fast path: if the Xbox texture pointer AND data address haven't changed, skip all work.
-		// We check Data too because SwitchTexture reuses the same pointer with different Data.
-		xbox::addr_xt xboxData = (pXboxBaseTexture != xbox::zeroptr) ? pXboxBaseTexture->Data : 0;
-		if (pXboxBaseTexture == s_lastXboxTexture[stage] && xboxData == s_lastXboxTextureData[stage]) {
-			continue;
-		}
 
 		IDirect3DBaseTexture* pHostBaseTexture = nullptr;
 		bool bNeedRelease = false;
@@ -8012,11 +8095,12 @@ void CxbxUpdateHostTextures()
 			}
 		}
 
-		HRESULT hRet = g_pD3DDevice->SetTexture(stage, pHostBaseTexture);
-		DEBUG_D3DRESULT(hRet, "g_pD3DDevice->SetTexture");
-		s_lastHostTexture[stage] = pHostBaseTexture;
-		s_lastXboxTexture[stage] = pXboxBaseTexture;
-		s_lastXboxTextureData[stage] = xboxData;
+		// Converted surface textures are released below, so they cannot be cached.
+		if (bNeedRelease || pHostBaseTexture != s_lastHostTexture[stage]) {
+			HRESULT hRet = g_pD3DDevice->SetTexture(stage, pHostBaseTexture);
+			DEBUG_D3DRESULT(hRet, "g_pD3DDevice->SetTexture");
+			s_lastHostTexture[stage] = bNeedRelease ? nullptr : pHostBaseTexture;
+		}
 
 		if (bNeedRelease) {
 			pHostBaseTexture->Release();
