@@ -212,6 +212,12 @@ xbox::hresult_xt WINAPI xbox::EMUPATCH(DirectSoundCreate)
             CxbxrAbort("Creating primary 3D Listener for DirectSound Failed!");
         }
 
+        // Host DirectSound applies 3D only while the primary buffer is playing.
+        hRet = g_pDSoundPrimaryBuffer->Play(0, 0, DSBPLAY_LOOPING);
+        if (hRet != DS_OK) {
+            EmuLog(LOG_LEVEL::WARNING, "Failed to start DirectSound primary buffer for 3D processing: %X", hRet);
+        }
+
         initialized = true;
     }
 

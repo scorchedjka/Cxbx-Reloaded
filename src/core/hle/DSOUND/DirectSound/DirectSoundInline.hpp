@@ -466,7 +466,11 @@ static inline void DSoundBufferReCreate(
     HRESULT hretDS = DSoundBufferCreate(&DSBufferDesc, pDSBufferNew);
     //create new DS3DBuffer from the new DSBuffer if the new DSBuffer is created successfully.
     if (pDSBufferNew != nullptr) {
-        DSound3DBufferCreate(pDSBufferNew, pDS3DBufferNew);
+        if (DSBufferDesc.dwFlags & DSBCAPS_CTRL3D) {
+            DSound3DBufferCreate(pDSBufferNew, pDS3DBufferNew);
+        } else {
+            pDS3DBufferNew = nullptr;
+        }
         DSoundBufferTransferSettings(pDSBuffer, pDSBufferNew, pDS3DBuffer, pDS3DBufferNew, Xb_Voice);//Sanity checks inside.
     }
     else {

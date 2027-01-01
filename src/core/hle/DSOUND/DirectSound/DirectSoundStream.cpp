@@ -269,6 +269,10 @@ xbox::hresult_xt WINAPI xbox::EMUPATCH(DirectSoundCreateStream)
         GeneratePCMFormat(DSBufferDesc, pdssd->lpwfxFormat, (DWORD &)pdssd->dwFlags, (*ppStream)->EmuFlags, 0,
                           xbox::zeroptr, (*ppStream)->X_BufferCacheSize, (*ppStream)->Xb_VoiceProperties, pdssd->mixBinsOutput,
                           &(*ppStream)->Xb_Voice);
+        if (DSBufferDesc.lpwfxFormat != nullptr && DSBufferDesc.lpwfxFormat->nChannels == 1) {
+            DSBufferDesc.dwFlags &= ~DSBCAPS_CTRLPAN;
+            DSBufferDesc.dwFlags |= DSBCAPS_CTRL3D;
+        }
 
         // Test case: Star Wars: KotOR has one packet greater than 5 seconds worth. Increasing to 10 seconds allow stream to work until
         // another test case below proven host's buffer size does not matter since packet's size can be greater than host's buffer size.
